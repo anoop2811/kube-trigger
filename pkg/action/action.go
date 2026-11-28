@@ -18,11 +18,13 @@ package action
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 
 	"github.com/kubevela/pkg/cue/cuex"
 	"github.com/kubevela/pkg/util/template/definition"
 	"github.com/mitchellh/hashstructure/v2"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -38,6 +40,9 @@ type Job struct {
 	context    any
 	properties any
 	template   string
+	// step is set when the action is a workflow step (prototype).
+	step bool
+	cli  client.Client
 }
 
 var _ executor.Job = &Job{}
@@ -48,8 +53,20 @@ var _ executor.Job = &Job{}
 // rendered for this event; the job's ID comes from meta as written, so jobs
 // from one trigger share it.
 func New(ctx context.Context, cli client.Client, meta v1alpha1.ActionMeta, properties *runtime.RawExtension, contextData map[string]interface{}) (*Job, error) {
+	var templ string
+	var step bool
 	template, err := definition.NewTemplateLoader(ctx, cli).LoadTemplate(ctx, meta.Type, definition.WithType(types.DefinitionTypeTriggerAction))
-	if err != nil {
+	switch {
+	case err == nil:
+		templ = template.Compile()
+	case apierrors.IsNotFound(err):
+		// PROTOTYPE: no trigger action of that name, so try a workflow step.
+		var stepErr error
+		if templ, stepErr = loadStepTemplate(ctx, cli, meta.Type); stepErr != nil {
+			return nil, fmt.Errorf("no trigger action %q (%v) and no workflow step: %w", meta.Type, err, stepErr)
+		}
+		step = true
+	default:
 		return nil, err
 	}
 	id, err := computeHash(meta)
@@ -58,7 +75,9 @@ func New(ctx context.Context, cli client.Client, meta v1alpha1.ActionMeta, prope
 	}
 	ret := Job{
 		id:         id,
-		template:   template.Compile(),
+		template:   templ,
+		step:       step,
+		cli:        cli,
 		sourceType: meta.Type,
 		context:    contextData,
 		properties: properties,
@@ -89,6 +108,10 @@ func (j *Job) ID() string {
 
 // Run execute action
 func (j *Job) Run(ctx context.Context) error {
+	if j.step {
+		contextData, _ := j.context.(map[string]interface{})
+		return runStep(ctx, j.cli, j.template, j.properties, contextData)
+	}
 	v, err := cuex.CompileStringWithOptions(ctx, j.template, cuex.WithExtraData("parameter", j.properties), cuex.WithExtraData("context", j.context))
 	if err != nil {
 		return err
